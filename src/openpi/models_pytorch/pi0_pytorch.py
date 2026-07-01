@@ -460,3 +460,96 @@ class PI0Pytorch(nn.Module):
         suffix_out = suffix_out[:, -self.config.action_horizon :]
         suffix_out = suffix_out.to(dtype=torch.float32)
         return self.action_out_proj(suffix_out)
+
+
+    @torch.no_grad()
+    def extract_prefix_embeddings(self, observation):
+        """Frozen final-layer (post-norm) prefix hidden states z_{1:M} for the RLT autoencoder.
+
+        Runs ONLY the PaliGemma prefix (image + language) through the backbone —
+        no suffix/action expert, no actions/noise/timestep needed. The prefix never
+        attends to the suffix (block mask), so this equals the prefix part of the
+        full forward, but is cheaper and observation-only.
+
+        Returns:
+            prefix_out:       [B, M, paligemma_width]  final-layer prefix embeddings
+            prefix_pad_masks: [B, M] bool, True = valid token (False = padding)
+        """
+        images, img_masks, lang_tokens, lang_masks, _state = \
+            self._preprocess_observation(observation, train=False)
+
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+            images, img_masks, lang_tokens, lang_masks
+        )
+
+        # Match the dtype handling used in forward()/sample_actions().
+        if (
+            self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
+            == torch.bfloat16
+        ):
+            prefix_embs = prefix_embs.to(dtype=torch.bfloat16)
+
+        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+        prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
+
+        # Eager attention so the custom 2D mask is honored (same as sample_actions).
+        self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"
+
+        # prefix-only call -> first branch in PaliGemmaWithExpertModel.forward,
+        # which sets prefix_output = language_model(...).last_hidden_state
+        (prefix_out, _suffix_out), _ = self.paligemma_with_expert.forward(
+            attention_mask=prefix_att_2d_masks_4d,
+            position_ids=prefix_position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs, None],   # prefix only; suffix=None
+            use_cache=False,
+        )
+
+        return prefix_out, prefix_pad_masks
+
+    @torch.no_grad()
+    def extract_prefix_embeddings(self, observation):
+        """Frozen final-layer (post-norm) prefix hidden states z_{1:M} for the RLT autoencoder.
+
+        Runs ONLY the PaliGemma prefix (image + language) through the backbone —
+        no suffix/action expert, no actions/noise/timestep needed. The prefix never
+        attends to the suffix (block mask), so this equals the prefix part of the
+        full forward, but is cheaper and observation-only.
+
+        Returns:
+            prefix_out:       [B, M, paligemma_width]  final-layer prefix embeddings
+            prefix_pad_masks: [B, M] bool, True = valid token (False = padding)
+        """
+        images, img_masks, lang_tokens, lang_masks, _state = \
+            self._preprocess_observation(observation, train=False)
+
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+            images, img_masks, lang_tokens, lang_masks
+        )
+
+        # Match the dtype handling used in forward()/sample_actions().
+        if (
+            self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
+            == torch.bfloat16
+        ):
+            prefix_embs = prefix_embs.to(dtype=torch.bfloat16)
+
+        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+        prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
+
+        # Eager attention so the custom 2D mask is honored (same as sample_actions).
+        self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"
+
+        # prefix-only call -> first branch in PaliGemmaWithExpertModel.forward,
+        # which sets prefix_output = language_model(...).last_hidden_state
+        (prefix_out, _suffix_out), _ = self.paligemma_with_expert.forward(
+            attention_mask=prefix_att_2d_masks_4d,
+            position_ids=prefix_position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs, None],   # prefix only; suffix=None
+            use_cache=False,
+        )
+
+        return prefix_out, prefix_pad_masks

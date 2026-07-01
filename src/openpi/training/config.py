@@ -463,6 +463,44 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotSingleArmDataConfig(DataConfigFactory):
+    default_prompt: str | None = None
+    repack_transforms: _transforms.Group = dataclasses.field(
+        default_factory=_transforms.Group
+    )
+    action_sequence_keys: Sequence[str] = ("actions",)
+
+    @override
+    def create(self, assets_dirs, model_config) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/image": "video",
+                        "observation/wrist_image": "wrist_video",
+                        "observation/state": "state",
+                        "actions": "actions",
+                        "prompt": "prompt",
+                        "task_index": "task_index",
+                    }
+                )
+            ]
+        )
+        data_transforms = _transforms.Group(
+            inputs=[libero_policy.LiberoInputs(model_type=model_config.model_type)],
+            outputs=[libero_policy.LiberoOutputs()],
+        )
+        model_transforms = ModelTransformFactory()(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=self.action_sequence_keys,
+        )
+
+@dataclasses.dataclass(frozen=True)
 class TrainConfig:
     # Name of the config. Must be unique. Will be used to reference this config.
     name: tyro.conf.Suppress[str]
@@ -532,7 +570,7 @@ class TrainConfig:
     # device memory will be reduced but training could potentially be slower.
     # eg. if total device is 4 and fsdp devices is 2; then the model will shard to 2 devices and run
     # data parallel between 2 groups of devices.
-    fsdp_devices: int = 1
+    fsdp_devices: int = 2
 
     @property
     def assets_dirs(self) -> pathlib.Path:
@@ -964,6 +1002,50 @@ _CONFIGS = [
         overwrite=True,
         exp_name="debug_pi05",
         wandb_enabled=False,
+    ),
+    TrainConfig(
+        name="pi05_stack_blue_cube",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32 , #7,## was 7 — must match the pi05_base checkpoint's projection
+            action_horizon=16,
+        ),
+        data=LeRobotSingleArmDataConfig(
+            repo_id="/home/q674850/openpi_original/data/stack_blue_cube_on_red_cube_two_narrow_positions_80_ep_functional_segmentation",
+            assets=AssetsConfig(
+                assets_dir="/home/q674850/openpi_original/assets/",
+                asset_id="pi05_stack_blue_cube",
+            ),
+            base_config=DataConfig(
+                prompt_from_task=True,   # pulls language from meta/tasks.jsonl
+            ),
+            default_prompt="stack the blue cube on the red cube",
+            action_sequence_keys=("actions",),   # your column is "actions" (plural)
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            # LiberoInputs reads these exact keys:
+                            "observation/image": "video",
+                            "observation/wrist_image": "wrist_video",
+                            "observation/state": "state",
+                            "actions": "actions",
+                        }
+                    )
+                ]
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+
+        ema_decay=None,      # <-- ADD: drops the EMA model copy (~12GB)
+
+        num_train_steps=20_000,
+        batch_size=64, #2
+
+        #pytorch_weight_path="pi05_base_pytorch", ä to finetune VLA
+        pytorch_weight_path="checkpoints/pi05_stack_blue_cube/pi05_pytorch_test/10000", #to train RLT autoencoder
+
+
     ),
     # RoboArena & PolaRiS configs.
     *roboarena_config.get_roboarena_configs(),

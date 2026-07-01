@@ -45,7 +45,12 @@ import openpi.models_pytorch.pi0_pytorch
 import openpi.shared.normalize as _normalize
 import openpi.training.config as _config
 import openpi.training.data_loader as _data
+from openpi.models_pytorch.rlt_attention import RLTokenAutoencoder
 
+import matplotlib.pyplot as plt
+import matplotlib.cm as cm
+import torch
+import torch.nn.functional as F
 
 def init_logging():
     level_mapping = {"DEBUG": "D", "INFO": "I", "WARNING": "W", "ERROR": "E", "CRITICAL": "C"}
@@ -622,10 +627,303 @@ def train_loop(config: _config.TrainConfig):
     cleanup_ddp()
 
 
+
+
+
+def clean_attention(attn_vec, pad_mask):
+    """attn_vec: [M]; pad_mask: [M] True=valid. Returns normalized [M] on CPU."""
+    attn_vec = attn_vec.detach().float().cpu()
+    pad_mask = pad_mask.detach().bool().cpu()
+    attn_vec = attn_vec.masked_fill(~pad_mask, 0.0)
+    attn_vec = attn_vec / attn_vec.sum().clamp_min(1e-8)
+    return attn_vec
+
+
+def make_attention_grids(attn_vec, pad_mask, title, n_img_tokens=256, n_cams=2):
+    """Plot RLT <rl>->prefix attention as per-camera 16x16 grids + language strip.
+
+    Assumes prefix token order is [cam0 patches (256), cam1 patches (256), language...].
+    Confirm this matches the order images are appended in embed_prefix.
+    """
+
+    a = clean_attention(attn_vec, pad_mask)          # [M], normalized over valid tokens
+    fig, axes = plt.subplots(1, n_cams + 1, figsize=(4 * (n_cams + 1), 4))
+
+    for c in range(n_cams):
+        seg = a[c * n_img_tokens:(c + 1) * n_img_tokens]
+        grid = seg.reshape(16, 16).numpy()           # 256 patches -> 16x16
+        im = axes[c].imshow(grid, aspect="equal")
+        axes[c].set_title(f"camera {c}")
+        axes[c].axis("off")
+        fig.colorbar(im, ax=axes[c], fraction=0.046, pad=0.04)
+
+    lang = a[n_cams * n_img_tokens:].numpy()
+    axes[-1].imshow(lang[None, :], aspect="auto")
+    axes[-1].set_title("language")
+    axes[-1].set_yticks([])
+    axes[-1].set_xlabel("language token index")
+
+    fig.suptitle(title)
+    fig.tight_layout()
+    return fig
+
+def make_attention_overlays(attn_vec, pad_mask, images, title,
+                            n_img_tokens=256, n_cams=2, alpha=0.5, cmap="jet"):
+    """Overlay RLT <rl>->prefix attention on the original camera frames.
+
+    Args:
+        attn_vec:  [M] attention weights from the <rl> token over the prefix.
+        pad_mask:  [M] bool, True = valid token.
+        images:    list of camera image tensors, each [3, H, W] or [H, W, 3],
+                   in the SAME ORDER as embed_prefix appends them (cam0, cam1).
+        title:     figure title.
+    Assumes prefix order is [cam0 (256), cam1 (256), language...].
+    """
+
+
+    a = clean_attention(attn_vec, pad_mask)              # [M], your normalized weights
+
+    def to_hwc01(img):
+        img = img.detach().float().cpu()
+        if img.shape[0] == 3:                            # CHW -> HWC
+            img = img.permute(1, 2, 0)
+        img = (img - img.min()) / (img.max() - img.min() + 1e-8)   # -> [0,1]
+        return img.numpy()
+
+    def upsample_weights(seg16, hw):
+        w = torch.as_tensor(seg16).float()[None, None]   # [1,1,16,16]
+        w = F.interpolate(w, size=hw, mode="bilinear", align_corners=False)[0, 0]
+        w = (w - w.min()) / (w.max() - w.min() + 1e-8)   # per-camera [0,1]
+        return w.numpy()
+
+    fig, axes = plt.subplots(2, n_cams, figsize=(5 * n_cams, 8))
+    if n_cams == 1:
+        axes = axes[:, None]
+
+    for c in range(n_cams):
+        seg = a[c * n_img_tokens:(c + 1) * n_img_tokens].reshape(16, 16).numpy()
+        base = to_hwc01(images[c])                       # [H,W,3]
+        H, W = base.shape[:2]
+        wmap = upsample_weights(seg, (H, W))             # [H,W] in [0,1]
+        heat = cm.get_cmap(cmap)(wmap)[..., :3]          # [H,W,3]
+        blended = (1 - alpha) * base + alpha * heat
+
+        axes[0, c].imshow(base)
+        axes[0, c].set_title(f"camera {c}: input")
+        axes[0, c].axis("off")
+
+        axes[1, c].imshow(blended)
+        # annotate raw attention mass so you can see relative camera importance
+        axes[1, c].set_title(f"camera {c}: overlay (mass={seg.sum():.3f})")
+        axes[1, c].axis("off")
+
+    fig.suptitle(title)
+    fig.tight_layout()
+    return fig
+
+
+def _masked_loss(recon, z, pad):
+    m = pad.float()
+    per_token = ((recon - z) ** 2).sum(dim=-1) * m
+    return (per_token.sum(dim=1) / m.sum(dim=1).clamp(min=1)).mean()
+
+def _cosine_metric(recon, z, pad):
+    cos = F.cosine_similarity(recon, z, dim=-1) * pad.float()   # [B, M]
+    return (cos.sum() / pad.float().sum().clamp(min=1)).item()
+
+def _r2_metric(recon, z, pad):
+    m = pad[..., None].float()
+    ss_res = (((recon - z) ** 2) * m).sum()
+    mu = (z * m).sum(1, keepdim=True) / m.sum(1, keepdim=True).clamp(min=1)
+    ss_tot = (((z - mu) ** 2) * m).sum()
+    return (1 - ss_res / ss_tot.clamp(min=1e-8)).item()
+
+def train_rlt_loop(config: _config.TrainConfig):
+    import os, safetensors.torch
+    import openpi.models.gemma as _gemma
+
+    use_ddp, local_rank, device = setup_ddp()
+    is_main = (not use_ddp) or (dist.get_rank() == 0)
+    set_seed(config.seed, local_rank)
+
+    # --- checkpoint dir + wandb ---
+    resuming = False
+    if config.overwrite and config.checkpoint_dir.exists():
+        shutil.rmtree(config.checkpoint_dir)
+        logging.info(f"Overwriting checkpoint directory: {config.checkpoint_dir}")
+    config.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    if is_main:
+        init_wandb(config, resuming=resuming, enabled=config.wandb_enabled)
+
+    # --- model config ---
+    if not isinstance(config.model, openpi.models.pi0_config.Pi0Config):
+        model_cfg = openpi.models.pi0_config.Pi0Config(
+            dtype=config.pytorch_training_precision,
+            action_dim=config.model.action_dim,
+            action_horizon=config.model.action_horizon,
+            max_token_len=config.model.max_token_len,
+            paligemma_variant=getattr(config.model, "paligemma_variant", "gemma_2b"),
+            action_expert_variant=getattr(config.model, "action_expert_variant", "gemma_300m"),
+            pi05=getattr(config.model, "pi05", False),
+        )
+    else:
+        model_cfg = config.model
+        object.__setattr__(model_cfg, "dtype", config.pytorch_training_precision)
+
+    # --- build + load + FREEZE the VLA ---
+    model = openpi.models_pytorch.pi0_pytorch.PI0Pytorch(model_cfg).to(device)
+    if config.pytorch_weight_path is not None:
+        model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
+        safetensors.torch.load_model(model, model_path)
+        logging.info(f"Loaded VLA weights from {model_path}")
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    # --- autoencoder (only trainable part) ---
+    width = _gemma.get_config(model_cfg.paligemma_variant).width   # 2048
+    rlt = RLTokenAutoencoder(d_model=width, d_rl=256, autoregressive=False).to(device)
+    if use_ddp:
+        rlt = torch.nn.parallel.DistributedDataParallel(
+            rlt, device_ids=[local_rank], output_device=local_rank,
+            find_unused_parameters=False,
+        )
+    rlt.train()
+    rlt_module = rlt.module if use_ddp else rlt        # <-- unwrapped handle for viz/save
+    opt = torch.optim.AdamW(rlt.parameters(), lr=3e-4)
+
+    loader, data_config = build_datasets(config)
+    viz_interval = getattr(config, "viz_interval", config.log_interval)
+
+    start_time = time.time()
+    infos = []
+    pbar = tqdm.tqdm(total=config.num_train_steps, desc="RLT", disable=not is_main) if is_main else None
+
+    global_step = 0
+    while global_step < config.num_train_steps:
+        for observation, actions in loader:
+            if global_step >= config.num_train_steps:
+                break
+            observation = jax.tree.map(lambda x: x.to(device), observation)
+
+            # --- frozen VLA prefix extraction ---
+            with torch.no_grad():
+                z, pad = model.extract_prefix_embeddings(observation)
+            zf = z.float().detach()
+
+            # --- train RLT autoencoder ---
+            z_rl, recon, loss = rlt(zf, pad_mask=pad, return_attn=False)
+
+            if loss.item() > 5000.0:
+                logging.warning(
+                    f"[rlt] SPIKE step={global_step} loss={loss.item():.1f} "
+                    f"z[min={zf.min().item():.3f} max={zf.max().item():.3f} "
+                    f"finite={torch.isfinite(zf).all().item()}] "
+                    f"recon[min={recon.min().item():.3f} max={recon.max().item():.3f} "
+                    f"finite={torch.isfinite(recon).all().item()}]"
+                )
+
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(rlt.parameters(), max_norm=1.0)
+            if torch.isfinite(loss) and torch.isfinite(gn):
+                opt.step()
+            else:
+                logging.warning(f"[rlt] skipped non-finite step {global_step}")
+
+            if is_main:
+                infos.append({"recon_loss": loss.item()})
+
+            # --- metrics + scalar logging ---
+            if is_main and global_step % config.log_interval == 0:
+                elapsed = time.time() - start_time
+                avg_loss = sum(i["recon_loss"] for i in infos) / max(1, len(infos))
+                with torch.no_grad():
+                    m = pad[..., None].float()
+                    mu = (zf * m).sum(1, keepdim=True) / m.sum(1, keepdim=True).clamp(min=1)
+                    base = _masked_loss(mu.expand_as(zf), zf, pad).item()
+                    cos = _cosine_metric(recon.detach(), zf, pad)
+                    r2 = _r2_metric(recon.detach(), zf, pad)
+                logging.info(
+                    f"[rlt] step={global_step} recon_loss={avg_loss:.1f} "
+                    f"mean_baseline={base:.1f} cosine={cos:.4f} R2={r2:.4f} time={elapsed:.1f}s"
+                )
+                if config.wandb_enabled:
+                    wandb.log({
+                        "rlt/recon_loss": avg_loss,
+                        "rlt/mean_baseline": base,
+                        "rlt/cosine": cos,
+                        "rlt/r2": r2,
+                        "rlt/grad_norm": gn.item() if torch.is_tensor(gn) else float(gn),
+                        "step": global_step,
+                        "time_per_step": elapsed / max(1, config.log_interval),
+                    }, step=global_step)
+                start_time = time.time()
+                infos = []
+
+            # --- attention visualization ---
+            if is_main and config.wandb_enabled and global_step % viz_interval == 0:
+                with torch.no_grad():
+                    # call the UNWRAPPED module (avoids DDP second-forward issues)
+                    _, _, _, aux = rlt_module(zf, pad_mask=pad, return_attn=True)
+                    attn = aux["rl_to_prefix_attn"].mean(dim=1)   # [B, M] mean over heads
+                    attn_mean = attn.mean(dim=0)                  # [M]   mean over batch
+                    fig = make_attention_grids(
+                        attn_mean, pad[0],
+                        title=f"RLT batch-mean attention, step {global_step}",
+                        n_img_tokens=256, n_cams=2,
+                    )
+                    wandb.log({"rlt/rl_to_prefix_attention": wandb.Image(fig)}, step=global_step)
+                    
+                    
+                    
+                    # --- overlay: one specific sample + its frames ---
+                    s = 0
+                    imgs = list(observation.images.values())           # [cam0, cam1], [B,3,224,224]
+                    fig_ov = make_attention_overlays(
+                        attn_vec=attn[s], pad_mask=pad[s],
+                        images=[imgs[0][s], imgs[1][s]],
+                        title=f"RLT <rl> attention overlay, step {global_step}",
+                        n_cams=2,
+                    )
+                    wandb.log({"rlt/rl_attention_overlay": wandb.Image(fig_ov)}, step=global_step)
+                    plt.close(fig)
+                    plt.close(fig_ov)
+
+
+
+
+
+            # --- save ---
+            if is_main and global_step % config.save_interval == 0 and global_step > 0:
+                out = config.checkpoint_dir / f"rlt_{global_step}.pt"
+                torch.save(rlt_module.state_dict(), out)        # <-- unwrapped
+                logging.info(f"[rlt] saved -> {out}")
+
+            global_step += 1
+            if pbar is not None:
+                pbar.update(1)
+                pbar.set_postfix({"recon": f"{loss.item():.6f}", "step": global_step})
+
+    if pbar is not None:
+        pbar.close()
+    if is_main:
+        out = config.checkpoint_dir / "rlt_final.pt"
+        torch.save(rlt_module.state_dict(), out)                # <-- unwrapped
+        logging.info(f"[rlt] saved final -> {out}")
+        if config.wandb_enabled:
+            wandb.finish()
+    cleanup_ddp()
+
+
+
+
+
 def main():
     init_logging()
     config = _config.cli()
     train_loop(config)
+    train_rlt_loop(config)
 
 
 if __name__ == "__main__":

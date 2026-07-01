@@ -1,3 +1,80 @@
+## RL Token (RLT Stage 1) — PyTorch π0.5
+
+This branch adds an implementation of **Stage 1 of the RL Token method** (Xu et al., 2026)
+on top of the frozen PyTorch π0.5 model. 
+
+Stage 1 learns a compact **RL token**: a single
+vector that summarizes the VLA's perceptual state, later intended as the input
+representation for an actor-critic. No RL is involved in this stage.
+
+### Approach
+
+- **The token is trained after VLA training, not jointly.** π0.5 is first fine-tuned, then frozen entirely; only the RL-token autoencoder is trained on top.
+
+- **Token extracted from the prefix embeddings, not the suffix.** The RL token summarizes
+  the VLA's perceptual state (image + language). The suffix (state + action) tokens and the action expert are not involved.
+
+### Architecture
+
+A learned `<rl>` token is appended to the frozen prefix embeddings `z_{1:M}`
+(shape `[B, M, 2048]`). A small transformer encoder reads out a compact bottleneck vector
+`z_rl`  at that position; a decoder reconstructs the original embeddings from only
+that vector. 
+
+### Usage
+
+Follow steps to finetune VLa in the PyTorch pipeline 
+
+**1. Train the VLA (or use an existing checkpoint).**
+
+
+**2. Point the RLT config at the frozen VLA checkpoint.**
+
+In `src/openpi/training/config.py`, set `pytorch_weight_path` in your `TrainConfig` to the
+directory of the trained VLA checkpoint 
+
+```python
+pytorch_weight_path="checkpoints/pi05_stack_blue_cube/",
+```
+
+**3. Train the RL token.**
+
+```bash
+python scripts/train_pytorch.py pi05_stack_blue_cube --exp-name=
+```
+
+
+### Evaluation
+
+Reconstruction loss alone is uninformative, so several diagnostics are logged:
+
+| Metric | What it measures | Result |
+|---|---|---|
+| **recon_loss** | MSE between reconstruction and true prefix embeddings — how well the single token recovers the full set | ~2.2 → ~0.25 |
+| **R²** | fraction of embedding variance the token explains (0 = no better than mean, 1 = perfect) | **~0.6** |
+| **cosine** | Directional (scale-free) alignment between reconstruction and true embeddings — semantic content preserved | **~0.92** |
+
+
+**Summary:** the token trains stably to convergence (~7300 steps) and is demonstrably
+informative — it explains ~60% of the prefix-embedding variance and reconstructs direction
+at ~0.92 cosine.
+
+### Attention visualization
+
+We also visualize which prefix tokens the RL token attends to (final encoder layer,
+head-averaged), overlaid on the camera frames. The attention is spatially **diffuse and
+not concentrated on the task-relevant objects** (cubes, gripper): reconstruction training
+induces broad scene coverage rather than object-grounding. 
+
+### Curves
+
+![RLT training curves](docs/images/curves.png)
+
+![RLT attention overlay](docs/images/attention_heatmaps.png)
+
+
+
+
 # openpi
 
 openpi holds open-source models and packages for robotics, published by the [Physical Intelligence team](https://www.physicalintelligence.company/).
